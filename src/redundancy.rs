@@ -49,24 +49,8 @@ pub fn find_dvdisaster() -> Result<PathBuf> {
     )
 }
 
-/// Creates a standalone ISO-9660/Joliet/RockRidge image from `staging_dir` at `iso_path`,
-/// padded to >= 4 MiB and 64 KiB Blu-ray ECC cluster alignment.
+/// Creates a standalone ISO-9660/Joliet image from `staging_dir` at `iso_path`.
 pub fn create_iso(staging_dir: &Path, iso_path: &Path, volume_label: &str) -> Result<()> {
-    if let Ok(xorriso) = which::which("xorriso") {
-        let status = Command::new(xorriso)
-            .args(["-as", "mkisofs", "-R", "-J", "-V", volume_label, "-o"])
-            .arg(iso_path)
-            .arg(staging_dir)
-            .status()
-            .context("Failed to create ISO image with xorriso")?;
-
-        if !status.success() {
-            bail!("xorriso ISO creation failed with status: {status}");
-        }
-        pad_iso_for_bluray(iso_path)?;
-        return Ok(());
-    }
-
     #[cfg(target_os = "macos")]
     {
         let status = Command::new("hdiutil")
@@ -86,13 +70,24 @@ pub fn create_iso(staging_dir: &Path, iso_path: &Path, volume_label: &str) -> Re
         if !status.success() {
             bail!("hdiutil makehybrid failed with status: {status}");
         }
-        pad_iso_for_bluray(iso_path)?;
         return Ok(());
     }
 
     #[cfg(not(target_os = "macos"))]
     {
-        bail!("xorriso is required to create ISO images on this platform");
+        let xorriso = which::which("xorriso")
+            .context("xorriso is required to create ISO images on this platform")?;
+        let status = Command::new(xorriso)
+            .args(["-as", "mkisofs", "-R", "-J", "-V", volume_label, "-o"])
+            .arg(iso_path)
+            .arg(staging_dir)
+            .status()
+            .context("Failed to create ISO image with xorriso")?;
+
+        if !status.success() {
+            bail!("xorriso ISO creation failed with status: {status}");
+        }
+        return Ok(());
     }
 }
 
@@ -147,44 +142,7 @@ pub fn extract_iso(iso_path: &Path, dest_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Pads an ISO image to at least 4 MiB (2048 sectors) and a multiple of
-/// 64 KiB (32 sectors = 1 Blu-ray ECC cluster) so BD-R drives don't fail on tiny tracks.
-fn pad_iso_for_bluray(iso_path: &Path) -> Result<()> {
-    let min_bytes: u64 = 4 * 1024 * 1024;
-    let cluster_bytes: u64 = 64 * 1024;
-    let file = fs::OpenOptions::new().write(true).open(iso_path)?;
-    let len = file.metadata()?.len();
-    let target = len.max(min_bytes);
-    let rem = target % cluster_bytes;
-    let padded = if rem == 0 {
-        target
-    } else {
-        target + (cluster_bytes - rem)
-    };
-    if padded > len {
-        file.set_len(padded)?;
-    }
-    Ok(())
-}
-
-/// Creates a separate `dvdisaster` RS01 `.ecc` file for an individual archive.
-pub fn add_file_ecc(archive_path: &Path, ecc_path: &Path) -> Result<()> {
-    let dvdisaster = find_dvdisaster()?;
-    let status = Command::new(&dvdisaster)
-        .args(["-mRS01", "-c", "-i"])
-        .arg(archive_path)
-        .arg("-e")
-        .arg(ecc_path)
-        .status()
-        .with_context(|| format!("Failed to run {}", dvdisaster.display()))?;
-
-    if !status.success() {
-        bail!("dvdisaster RS01 ECC generation failed with status: {status}");
-    }
-    Ok(())
-}
-
-/// Augments a standalone ISO image with dvdisaster RS02 error-correction data (for BD-RE).
+/// Augments a standalone ISO image with dvdisaster RS02 error-correction data.
 pub fn add_dvdisaster_ecc(iso_path: &Path) -> Result<()> {
     let dvdisaster = find_dvdisaster()?;
     let status = Command::new(&dvdisaster)
