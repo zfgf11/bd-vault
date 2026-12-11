@@ -19,7 +19,7 @@
 ## Installation (macOS)
 
 ```bash
-brew install glib gettext xorriso && git clone --depth 1 https://github.com/zfgf11/bd-vault.git /tmp/bd-vault && cargo install --path /tmp/bd-vault && rm -rf /tmp/bd-vault
+brew install glib gettext xorriso cdrtools && git clone --depth 1 https://github.com/zfgf11/bd-vault.git /tmp/bd-vault && cargo install --path /tmp/bd-vault && rm -rf /tmp/bd-vault
 ```
 
 ---

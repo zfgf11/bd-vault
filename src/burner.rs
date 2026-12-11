@@ -21,6 +21,13 @@ pub enum DiscBlankStatus {
 }
 
 #[derive(Clone, Debug)]
+pub struct MultisessionInfo {
+    pub disk_device: String,
+    pub last_session_start: u64,
+    pub next_writable_address: u64,
+}
+
+#[derive(Clone, Debug)]
 pub struct DiscTrack {
     pub track_number: u32,
     pub session_number: u32,
@@ -85,6 +92,117 @@ pub fn check_disc_blank(device: Option<&str>) -> DiscBlankStatus {
         let _ = device;
         DiscBlankStatus::Unknown
     }
+}
+
+/// Queries multisession track offsets on an existing appendable disc (macOS).
+#[cfg(target_os = "macos")]
+pub fn get_multisession_info(device: Option<&str>) -> Result<Option<MultisessionInfo>> {
+    let info = match get_disc_sessions(device) {
+        Ok(i) => i,
+        Err(_) => return Ok(None),
+    };
+
+    let mut track_cmd = Command::new("drutil");
+    track_cmd.arg("trackinfo");
+    if let Some(dev) = device {
+        track_cmd.args(["-drive", dev]);
+    }
+    let track_out = track_cmd
+        .output()
+        .context("Failed to run drutil trackinfo")?;
+    let track_str = String::from_utf8_lossy(&track_out.stdout);
+
+    let mut next_writable: Option<u64> = None;
+    let mut cur_nwa: Option<u64> = None;
+    let mut cur_blank: Option<bool> = None;
+
+    for line in track_str.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("Track ") && trimmed.ends_with("info:") {
+            if cur_blank == Some(true) {
+                if let Some(n) = cur_nwa {
+                    next_writable = Some(n);
+                }
+            }
+            cur_nwa = None;
+            cur_blank = None;
+        } else if let Some(val) = trimmed.strip_prefix("nextWritableAddress:") {
+            if val.contains("(valid)") {
+                cur_nwa = val.trim().split_whitespace().next().and_then(|s| s.parse().ok());
+            }
+        } else if let Some(val) = trimmed.strip_prefix("blank:") {
+            cur_blank = match val.trim() {
+                "true" => Some(true),
+                "false" => Some(false),
+                _ => None,
+            };
+        }
+    }
+    if cur_blank == Some(true) {
+        if let Some(n) = cur_nwa {
+            next_writable = Some(n);
+        }
+    }
+
+    let Some(next_writable_address) = next_writable else {
+        return Ok(None);
+    };
+    if info.tracks.is_empty() {
+        return Ok(None);
+    }
+
+    let recorded_starts: Vec<u64> = info.tracks.iter().map(|t| t.start_lba).collect();
+    let last_session_start = if recorded_starts.len() == 1 {
+        recorded_starts[0]
+    } else {
+        pick_latest_valid_session(&info.disk_device, &recorded_starts)
+    };
+
+    Ok(Some(MultisessionInfo {
+        disk_device: info.disk_device,
+        last_session_start,
+        next_writable_address,
+    }))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn get_multisession_info(_device: Option<&str>) -> Result<Option<MultisessionInfo>> {
+    Ok(None)
+}
+
+#[cfg(target_os = "macos")]
+fn pick_latest_valid_session(disk_device: &str, recorded_starts: &[u64]) -> u64 {
+    let Ok(xorriso) = which::which("xorriso") else {
+        return *recorded_starts.last().unwrap();
+    };
+    let _ = unmount_disc(disk_device);
+    let indev = format!("stdio:{disk_device}");
+
+    for &start in recorded_starts.iter().rev() {
+        if let Ok(out) = Command::new(&xorriso)
+            .args([
+                "-indev",
+                &indev,
+                "-load",
+                "sbsector",
+                &start.to_string(),
+                "-ls",
+                "/",
+            ])
+            .output()
+        {
+            let combined = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            if out.status.success() && !combined.contains("No ISO 9660 image") {
+                return start;
+            }
+        }
+    }
+
+    *recorded_starts.last().unwrap()
 }
 
 /// Lists all recorded tracks/sessions on the inserted disc (macOS).
@@ -275,53 +393,43 @@ pub fn list_devices() -> Result<()> {
 pub fn burn_iso(iso_path: &Path, mode: DiscMode, device: Option<&str>) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
-        let mut cmd = Command::new("drutil");
-        cmd.arg("burn");
-        if mode == DiscMode::Multisession {
-            cmd.arg("-appendable");
+        let cdrecord = which::which("cdrecord")
+            .context("cdrecord is required on macOS (install via `brew install cdrtools`)")?;
+
+        // Ensure any mounted disc is unmounted before pausing diskarbitrationd.
+        if let Ok(info) = get_disc_sessions(device) {
+            let _ = unmount_disc(&info.disk_device);
+        }
+
+        println!("Burning via cdrecord (sudo required to temporarily pause macOS diskarbitrationd)...");
+        let multi_flag = if mode == DiscMode::Multisession {
+            "-multi"
         } else {
-            cmd.arg("-erase");
-        }
-        if let Some(dev) = device {
-            cmd.args(["-drive", dev]);
-        }
-        cmd.arg(iso_path);
-        cmd.stdout(std::process::Stdio::piped());
-        cmd.stderr(std::process::Stdio::piped());
+            "blank=fast"
+        };
+        let dev_arg = device.unwrap_or("IOBDServices");
 
-        let mut child = cmd.spawn().context("Failed to run drutil burn")?;
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
+        let script = r#"
+set -e
+DA_PID=$(pgrep -x diskarbitrationd || true)
+if [ -n "$DA_PID" ]; then
+  kill -STOP "$DA_PID"
+  trap 'kill -CONT "$DA_PID" 2>/dev/null || true' EXIT
+fi
+"$1" -v dev="$2" "$3" "$4"
+"#;
 
-        let err_handle = std::thread::spawn(move || {
-            let mut failed = false;
-            if let Some(err) = stderr {
-                use std::io::{BufRead, BufReader};
-                for line in BufReader::new(err).lines().map_while(Result::ok) {
-                    eprintln!("{line}");
-                    if line.contains("Burn failed:") {
-                        failed = true;
-                    }
-                }
-            }
-            failed
-        });
+        let status = Command::new("sudo")
+            .args(["sh", "-c", script, "bd-vault-burn"])
+            .arg(&cdrecord)
+            .arg(dev_arg)
+            .arg(multi_flag)
+            .arg(iso_path)
+            .status()
+            .context("Failed to run sudo cdrecord")?;
 
-        let mut out_failed = false;
-        if let Some(out) = stdout {
-            use std::io::{BufRead, BufReader};
-            for line in BufReader::new(out).lines().map_while(Result::ok) {
-                println!("{line}");
-                if line.contains("Burn failed:") {
-                    out_failed = true;
-                }
-            }
-        }
-
-        let err_failed = err_handle.join().unwrap_or(false);
-        let status = child.wait().context("Failed to wait for drutil burn")?;
-        if !status.success() || out_failed || err_failed {
-            bail!("drutil burn failed (status: {status})");
+        if !status.success() {
+            bail!("cdrecord burn failed with status: {status}");
         }
         return Ok(());
     }

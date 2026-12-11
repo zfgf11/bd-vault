@@ -1,3 +1,4 @@
+use crate::burner::MultisessionInfo;
 use anyhow::{bail, Context, Result};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -49,49 +50,64 @@ pub fn find_dvdisaster() -> Result<PathBuf> {
     )
 }
 
-/// Creates a standalone ISO-9660/Joliet image from `staging_dir` at `iso_path`.
-pub fn create_iso(staging_dir: &Path, iso_path: &Path, volume_label: &str) -> Result<()> {
-    #[cfg(target_os = "macos")]
-    {
-        let status = Command::new("hdiutil")
+/// Creates an ISO-9660/Joliet/RockRidge image from `staging_dir` at `iso_path`.
+/// When `multisession` is `Some`, uses `xorriso -as mkisofs -C ... -M ...` so
+/// all previous sessions' files remain visible in Finder alongside the new session.
+pub fn create_iso(
+    staging_dir: &Path,
+    iso_path: &Path,
+    volume_label: &str,
+    multisession: Option<&MultisessionInfo>,
+) -> Result<()> {
+    let xorriso = which::which("xorriso")
+        .context("xorriso is required (install via `brew install xorriso`)")?;
+
+    if let Some(ms) = multisession {
+        #[cfg(target_os = "macos")]
+        crate::burner::unmount_disc(&ms.disk_device)?;
+
+        let c_arg = format!("{},{}", ms.last_session_start, ms.next_writable_address);
+        let m_arg = format!("stdio:{}", ms.disk_device);
+
+        let status = Command::new(xorriso)
             .args([
-                "makehybrid",
-                "-iso",
-                "-joliet",
-                "-default-volume-name",
+                "-as",
+                "mkisofs",
+                "-C",
+                &c_arg,
+                "-M",
+                &m_arg,
+                "-R",
+                "-J",
+                "-V",
                 volume_label,
                 "-o",
             ])
             .arg(iso_path)
             .arg(staging_dir)
             .status()
-            .context("Failed to execute hdiutil makehybrid")?;
+            .context("Failed to run xorriso multisession ISO builder")?;
 
         if !status.success() {
-            bail!("hdiutil makehybrid failed with status: {status}");
+            bail!("xorriso multisession ISO creation failed with status: {status}");
         }
         return Ok(());
     }
 
-    #[cfg(not(target_os = "macos"))]
-    {
-        let xorriso = which::which("xorriso")
-            .context("xorriso is required to create ISO images on this platform")?;
-        let status = Command::new(xorriso)
-            .args(["-as", "mkisofs", "-R", "-J", "-V", volume_label, "-o"])
-            .arg(iso_path)
-            .arg(staging_dir)
-            .status()
-            .context("Failed to create ISO image with xorriso")?;
+    let status = Command::new(xorriso)
+        .args(["-as", "mkisofs", "-R", "-J", "-V", volume_label, "-o"])
+        .arg(iso_path)
+        .arg(staging_dir)
+        .status()
+        .context("Failed to create ISO image with xorriso")?;
 
-        if !status.success() {
-            bail!("xorriso ISO creation failed with status: {status}");
-        }
-        return Ok(());
+    if !status.success() {
+        bail!("xorriso ISO creation failed with status: {status}");
     }
+    Ok(())
 }
 
-/// Lists files inside a standalone ISO using `xorriso`.
+/// Lists files inside an ISO using `xorriso`.
 pub fn list_iso_files(iso_path: &Path) -> Result<Vec<String>> {
     let xorriso = which::which("xorriso").context("xorriso is required to inspect ISO images")?;
     let out = Command::new(xorriso)
@@ -142,7 +158,24 @@ pub fn extract_iso(iso_path: &Path, dest_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Augments a standalone ISO image with dvdisaster RS02 error-correction data.
+/// Creates a separate `dvdisaster` RS01 `.ecc` file for an individual archive.
+pub fn add_file_ecc(archive_path: &Path, ecc_path: &Path) -> Result<()> {
+    let dvdisaster = find_dvdisaster()?;
+    let status = Command::new(&dvdisaster)
+        .args(["-mRS01", "-c", "-i"])
+        .arg(archive_path)
+        .arg("-e")
+        .arg(ecc_path)
+        .status()
+        .with_context(|| format!("Failed to run {}", dvdisaster.display()))?;
+
+    if !status.success() {
+        bail!("dvdisaster RS01 ECC generation failed with status: {status}");
+    }
+    Ok(())
+}
+
+/// Augments a standalone ISO image with dvdisaster RS02 error-correction data (for BD-RE).
 pub fn add_dvdisaster_ecc(iso_path: &Path) -> Result<()> {
     let dvdisaster = find_dvdisaster()?;
     let status = Command::new(&dvdisaster)
