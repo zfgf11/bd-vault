@@ -218,7 +218,12 @@ fn pick_latest_valid_session(disk_device: &str, recorded_starts: &[u64]) -> u64 
             ])
             .output()
         {
-            if out.status.success() {
+            let combined = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            if out.status.success() && !combined.contains("No ISO 9660 image") {
                 return start;
             }
         }

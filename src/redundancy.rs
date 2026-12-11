@@ -139,10 +139,10 @@ pub fn create_iso(
     }
 }
 
-/// Pads an ISO image to at least 2 MiB (1024 sectors) and a multiple of
+/// Pads an ISO image to at least 4 MiB (2048 sectors) and a multiple of
 /// 64 KiB (32 sectors = 1 Blu-ray ECC cluster) so BD-R drives don't fail on tiny tracks.
 fn pad_iso_for_bluray(iso_path: &Path) -> Result<()> {
-    let min_bytes: u64 = 2 * 1024 * 1024;
+    let min_bytes: u64 = 4 * 1024 * 1024;
     let cluster_bytes: u64 = 64 * 1024;
     let file = fs::OpenOptions::new().write(true).open(iso_path)?;
     let len = file.metadata()?.len();
