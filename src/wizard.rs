@@ -16,7 +16,8 @@ pub fn run() -> Result<()> {
 
     let actions = [
         "Backup files to Blu-ray",
-        "Restore / Decrypt an archive",
+        "Restore from Blu-ray disc (all sessions)",
+        "Restore / Decrypt a local archive",
         "Verify an ISO image (dvdisaster)",
         "List optical drives",
         "Exit",
@@ -30,9 +31,10 @@ pub fn run() -> Result<()> {
 
     match selection {
         0 => backup_wizard(&theme),
-        1 => restore_wizard(&theme),
-        2 => verify_wizard(&theme),
-        3 => burner::list_devices(),
+        1 => restore_disc_wizard(&theme),
+        2 => restore_wizard(&theme),
+        3 => verify_wizard(&theme),
+        4 => burner::list_devices(),
         _ => Ok(()),
     }
 }
@@ -193,6 +195,68 @@ fn backup_wizard(theme: &ColorfulTheme) -> Result<()> {
         include_recovery,
         !include_recovery,
     )
+}
+
+fn restore_disc_wizard(theme: &ColorfulTheme) -> Result<()> {
+    println!("\n{}", style("Scanning Blu-ray disc sessions...").dim());
+    let info = burner::get_disc_sessions(None)?;
+    let tmp = tempfile::tempdir()?;
+
+    let mut valid_sessions = Vec::new();
+    let mut labels = Vec::new();
+
+    for track in &info.tracks {
+        let iso = tmp.path().join(format!("track-{}.iso", track.track_number));
+        burner::extract_track_iso(&info.disk_device, track, &iso)?;
+        if let Ok(files) = redundancy::list_iso_files(&iso) {
+            labels.push(format!(
+                "Session {} (Track {}) — {}",
+                track.session_number,
+                track.track_number,
+                files.join(", ")
+            ));
+            valid_sessions.push(iso);
+        }
+    }
+
+    if valid_sessions.is_empty() {
+        bail!("No readable ISO sessions found on {}.", info.disk_device);
+    }
+
+    let idx = Select::with_theme(theme)
+        .with_prompt("Select session to restore")
+        .items(&labels)
+        .default(valid_sessions.len() - 1)
+        .interact()?;
+
+    let out_raw: String = Input::with_theme(theme)
+        .with_prompt("Destination directory")
+        .default("./restored".to_string())
+        .interact_text()?;
+    let out_dir = PathBuf::from(out_raw.trim());
+
+    let extract_dir = tmp.path().join("extracted");
+    redundancy::extract_iso(&valid_sessions[idx], &extract_dir)?;
+
+    let mut archive_path: Option<PathBuf> = None;
+    for entry in std::fs::read_dir(&extract_dir)? {
+        let path = entry?.path();
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            if name.ends_with(".tar.age") || name.ends_with(".tar") {
+                archive_path = Some(path);
+                break;
+            }
+        }
+    }
+
+    let archive = archive_path.ok_or_else(|| {
+        anyhow::anyhow!(
+            "No .tar or .tar.age archive found in session (extracted raw files to {})",
+            extract_dir.display()
+        )
+    })?;
+
+    run_restore(&archive, &out_dir)
 }
 
 fn restore_wizard(theme: &ColorfulTheme) -> Result<()> {

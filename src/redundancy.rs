@@ -1,4 +1,3 @@
-use crate::burner::MultisessionInfo;
 use anyhow::{bail, Context, Result};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -50,52 +49,9 @@ pub fn find_dvdisaster() -> Result<PathBuf> {
     )
 }
 
-/// Creates an ISO-9660/Joliet/RockRidge image from `staging_dir` at `iso_path`.
-/// When `multisession` is `Some`, uses `xorriso -as mkisofs -C ... -M ...` so
-/// previous sessions' files remain visible alongside the new session.
-pub fn create_iso(
-    staging_dir: &Path,
-    iso_path: &Path,
-    volume_label: &str,
-    multisession: Option<&MultisessionInfo>,
-) -> Result<()> {
-    if let Some(ms) = multisession {
-        let xorriso = which::which("xorriso").context(
-            "xorriso is required for multisession merging (install via `brew install xorriso`)",
-        )?;
-
-        #[cfg(target_os = "macos")]
-        crate::burner::unmount_disc(&ms.disk_device)?;
-
-        let c_arg = format!("{},{}", ms.last_session_start, ms.next_writable_address);
-        let m_arg = format!("stdio:{}", ms.disk_device);
-
-        let status = Command::new(xorriso)
-            .args([
-                "-as",
-                "mkisofs",
-                "-C",
-                &c_arg,
-                "-M",
-                &m_arg,
-                "-R",
-                "-J",
-                "-V",
-                volume_label,
-                "-o",
-            ])
-            .arg(iso_path)
-            .arg(staging_dir)
-            .status()
-            .context("Failed to run xorriso multisession ISO builder")?;
-
-        if !status.success() {
-            bail!("xorriso multisession ISO creation failed with status: {status}");
-        }
-        pad_iso_for_bluray(iso_path)?;
-        return Ok(());
-    }
-
+/// Creates a standalone ISO-9660/Joliet/RockRidge image from `staging_dir` at `iso_path`,
+/// padded to >= 4 MiB and 64 KiB Blu-ray ECC cluster alignment.
+pub fn create_iso(staging_dir: &Path, iso_path: &Path, volume_label: &str) -> Result<()> {
     if let Ok(xorriso) = which::which("xorriso") {
         let status = Command::new(xorriso)
             .args(["-as", "mkisofs", "-R", "-J", "-V", volume_label, "-o"])
@@ -130,6 +86,7 @@ pub fn create_iso(
         if !status.success() {
             bail!("hdiutil makehybrid failed with status: {status}");
         }
+        pad_iso_for_bluray(iso_path)?;
         return Ok(());
     }
 
@@ -137,6 +94,57 @@ pub fn create_iso(
     {
         bail!("xorriso is required to create ISO images on this platform");
     }
+}
+
+/// Lists files inside a standalone ISO using `xorriso`.
+pub fn list_iso_files(iso_path: &Path) -> Result<Vec<String>> {
+    let xorriso = which::which("xorriso").context("xorriso is required to inspect ISO images")?;
+    let out = Command::new(xorriso)
+        .args(["-indev"])
+        .arg(iso_path)
+        .args(["-ls", "/"])
+        .output()
+        .context("Failed to inspect ISO with xorriso")?;
+
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    if !out.status.success() || combined.contains("No ISO 9660 image") {
+        bail!("Not a valid ISO 9660 session");
+    }
+
+    let files = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| {
+            let trimmed = l.trim().trim_matches('\'');
+            if trimmed.is_empty() || trimmed.starts_with("xorriso") {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        })
+        .collect();
+    Ok(files)
+}
+
+/// Extracts all files from `iso_path` into `dest_dir` using `xorriso`.
+pub fn extract_iso(iso_path: &Path, dest_dir: &Path) -> Result<()> {
+    let xorriso = which::which("xorriso").context("xorriso is required to extract ISO images")?;
+    fs::create_dir_all(dest_dir)?;
+    let status = Command::new(xorriso)
+        .args(["-osirrox", "on", "-indev"])
+        .arg(iso_path)
+        .args(["-extract", "/"])
+        .arg(dest_dir)
+        .status()
+        .context("Failed to extract ISO with xorriso")?;
+
+    if !status.success() {
+        bail!("xorriso ISO extraction failed with status: {status}");
+    }
+    Ok(())
 }
 
 /// Pads an ISO image to at least 4 MiB (2048 sectors) and a multiple of
@@ -159,8 +167,7 @@ fn pad_iso_for_bluray(iso_path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Creates a separate `dvdisaster` RS01 `.ecc` file for an individual archive
-/// (safe for multisession discs without altering ISO sector offsets).
+/// Creates a separate `dvdisaster` RS01 `.ecc` file for an individual archive.
 pub fn add_file_ecc(archive_path: &Path, ecc_path: &Path) -> Result<()> {
     let dvdisaster = find_dvdisaster()?;
     let status = Command::new(&dvdisaster)

@@ -85,6 +85,12 @@ enum Commands {
     },
     /// List available optical drives
     Devices,
+    /// List all sessions and files on the inserted Blu-ray disc
+    Sessions {
+        /// Optical drive identifier (optional)
+        #[arg(short, long)]
+        device: Option<String>,
+    },
 }
 
 fn main() -> Result<()> {
@@ -93,6 +99,7 @@ fn main() -> Result<()> {
     match cli.command {
         None => wizard::run(),
         Some(Commands::Devices) => burner::list_devices(),
+        Some(Commands::Sessions { device }) => list_sessions_cli(device.as_deref()),
         Some(Commands::Verify { iso }) => redundancy::verify_iso(&iso),
         Some(Commands::Decrypt { input, output }) => {
             let pass = rpassword::prompt_password("Enter decryption passphrase: ")?;
@@ -254,14 +261,8 @@ pub fn run_backup(
         None => work_dir.path().join(&iso_name),
     };
 
-    let multisession = if !dry_run && mode == DiscMode::Multisession {
-        burner::get_multisession_info(device)?
-    } else {
-        None
-    };
-
-    let volume_label = format!("BDVAULT_{timestamp}");
-    redundancy::create_iso(&staging_dir, &iso_path, &volume_label, multisession.as_ref())?;
+    let volume_label = "BDVAULT";
+    redundancy::create_iso(&staging_dir, &iso_path, volume_label)?;
 
     if mode == DiscMode::BdRe {
         redundancy::add_dvdisaster_ecc(&iso_path)?;
@@ -274,5 +275,38 @@ pub fn run_backup(
 
     burner::burn_iso(&iso_path, mode, device)?;
     println!("Backup burned successfully ({mode:?}).");
+    Ok(())
+}
+
+pub fn list_sessions_cli(device: Option<&str>) -> Result<()> {
+    let info = burner::get_disc_sessions(device)?;
+    if info.tracks.is_empty() {
+        println!("No recorded sessions found on {}.", info.disk_device);
+        return Ok(());
+    }
+    let tmp = tempdir()?;
+    println!("Disc: {} ({} track(s))", info.disk_device, info.tracks.len());
+    for track in &info.tracks {
+        let iso = tmp.path().join(format!("track-{}.iso", track.track_number));
+        burner::extract_track_iso(&info.disk_device, track, &iso)?;
+        match redundancy::list_iso_files(&iso) {
+            Ok(files) => {
+                println!(
+                    "  Session {} (Track {}, LBA {}, {} blocks): {}",
+                    track.session_number,
+                    track.track_number,
+                    track.start_lba,
+                    track.size_blocks,
+                    files.join(", ")
+                );
+            }
+            Err(_) => {
+                println!(
+                    "  Session {} (Track {}, LBA {}, {} blocks): [incomplete / unreadable]",
+                    track.session_number, track.track_number, track.start_lba, track.size_blocks
+                );
+            }
+        }
+    }
     Ok(())
 }

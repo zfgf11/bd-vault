@@ -1,5 +1,7 @@
 use anyhow::{bail, Context, Result};
 use clap::ValueEnum;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::process::Command;
 
@@ -19,10 +21,17 @@ pub enum DiscBlankStatus {
 }
 
 #[derive(Clone, Debug)]
-pub struct MultisessionInfo {
+pub struct DiscTrack {
+    pub track_number: u32,
+    pub session_number: u32,
+    pub start_lba: u64,
+    pub size_blocks: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct DiscSessionsInfo {
     pub disk_device: String,
-    pub last_session_start: u64,
-    pub next_writable_address: u64,
+    pub tracks: Vec<DiscTrack>,
 }
 
 /// Checks whether the inserted disc appears to be blank/new.
@@ -78,9 +87,9 @@ pub fn check_disc_blank(device: Option<&str>) -> DiscBlankStatus {
     }
 }
 
-/// Queries multisession track offsets on an existing appendable disc (macOS).
+/// Lists all recorded tracks/sessions on the inserted disc (macOS).
 #[cfg(target_os = "macos")]
-pub fn get_multisession_info(device: Option<&str>) -> Result<Option<MultisessionInfo>> {
+pub fn get_disc_sessions(device: Option<&str>) -> Result<DiscSessionsInfo> {
     let mut status_cmd = Command::new("drutil");
     status_cmd.arg("status");
     if let Some(dev) = device {
@@ -99,11 +108,8 @@ pub fn get_multisession_info(device: Option<&str>) -> Result<Option<Multisession
             } else {
                 None
             }
-        });
-
-    let Some(disk_device) = disk_device else {
-        return Ok(None);
-    };
+        })
+        .context("No optical disc inserted or device name not found")?;
 
     let mut track_cmd = Command::new("drutil");
     track_cmd.arg("trackinfo");
@@ -115,30 +121,32 @@ pub fn get_multisession_info(device: Option<&str>) -> Result<Option<Multisession
         .context("Failed to run drutil trackinfo")?;
     let track_str = String::from_utf8_lossy(&track_out.stdout);
 
-    let mut recorded_starts: Vec<u64> = Vec::new();
-    let mut next_writable: Option<u64> = None;
-
+    let mut tracks = Vec::new();
+    let mut cur_track: Option<u32> = None;
+    let mut cur_session: Option<u32> = None;
     let mut cur_start: Option<u64> = None;
-    let mut cur_nwa: Option<u64> = None;
+    let mut cur_size: Option<u64> = None;
     let mut cur_blank: Option<bool> = None;
 
-    let flush_track = |start: Option<u64>,
-                       nwa: Option<u64>,
+    let flush_track = |t: Option<u32>,
+                       s: Option<u32>,
+                       start: Option<u64>,
+                       size: Option<u64>,
                        blank: Option<bool>,
-                       rec_starts: &mut Vec<u64>,
-                       next_w: &mut Option<u64>| {
-        match blank {
-            Some(false) => {
-                if let Some(s) = start {
-                    rec_starts.push(s);
+                       out: &mut Vec<DiscTrack>| {
+        if blank == Some(false) {
+            if let (Some(track_number), Some(session_number), Some(start_lba), Some(size_blocks)) =
+                (t, s, start, size)
+            {
+                if size_blocks > 0 {
+                    out.push(DiscTrack {
+                        track_number,
+                        session_number,
+                        start_lba,
+                        size_blocks,
+                    });
                 }
             }
-            Some(true) => {
-                if let Some(n) = nwa {
-                    *next_w = Some(n);
-                }
-            }
-            None => {}
         }
     };
 
@@ -146,21 +154,26 @@ pub fn get_multisession_info(device: Option<&str>) -> Result<Option<Multisession
         let trimmed = line.trim();
         if trimmed.starts_with("Track ") && trimmed.ends_with("info:") {
             flush_track(
+                cur_track,
+                cur_session,
                 cur_start,
-                cur_nwa,
+                cur_size,
                 cur_blank,
-                &mut recorded_starts,
-                &mut next_writable,
+                &mut tracks,
             );
+            cur_track = None;
+            cur_session = None;
             cur_start = None;
-            cur_nwa = None;
+            cur_size = None;
             cur_blank = None;
+        } else if let Some(val) = trimmed.strip_prefix("trackNumber:") {
+            cur_track = val.trim().parse().ok();
+        } else if let Some(val) = trimmed.strip_prefix("sessionNumber:") {
+            cur_session = val.trim().parse().ok();
         } else if let Some(val) = trimmed.strip_prefix("trackStartAddress:") {
             cur_start = val.trim().split_whitespace().next().and_then(|s| s.parse().ok());
-        } else if let Some(val) = trimmed.strip_prefix("nextWritableAddress:") {
-            if val.contains("(valid)") {
-                cur_nwa = val.trim().split_whitespace().next().and_then(|s| s.parse().ok());
-            }
+        } else if let Some(val) = trimmed.strip_prefix("trackSize:") {
+            cur_size = val.trim().split_whitespace().next().and_then(|s| s.parse().ok());
         } else if let Some(val) = trimmed.strip_prefix("blank:") {
             cur_blank = match val.trim() {
                 "true" => Some(true),
@@ -170,84 +183,62 @@ pub fn get_multisession_info(device: Option<&str>) -> Result<Option<Multisession
         }
     }
     flush_track(
+        cur_track,
+        cur_session,
         cur_start,
-        cur_nwa,
+        cur_size,
         cur_blank,
-        &mut recorded_starts,
-        &mut next_writable,
+        &mut tracks,
     );
 
-    let Some(next_writable_address) = next_writable else {
-        return Ok(None);
-    };
-    if recorded_starts.is_empty() {
-        return Ok(None);
-    }
-
-    let last_session_start = if recorded_starts.len() == 1 {
-        recorded_starts[0]
-    } else {
-        pick_latest_valid_session(&disk_device, &recorded_starts)
-    };
-
-    Ok(Some(MultisessionInfo {
+    Ok(DiscSessionsInfo {
         disk_device,
-        last_session_start,
-        next_writable_address,
-    }))
-}
-
-#[cfg(target_os = "macos")]
-fn pick_latest_valid_session(disk_device: &str, recorded_starts: &[u64]) -> u64 {
-    let Ok(xorriso) = which::which("xorriso") else {
-        return *recorded_starts.last().unwrap();
-    };
-    let _ = unmount_disc(disk_device);
-    let indev = format!("stdio:{disk_device}");
-
-    for &start in recorded_starts.iter().rev() {
-        if let Ok(out) = Command::new(&xorriso)
-            .args([
-                "-indev",
-                &indev,
-                "-load",
-                "sbsector",
-                &start.to_string(),
-                "-ls",
-                "/",
-            ])
-            .output()
-        {
-            let combined = format!(
-                "{}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-            if out.status.success() && !combined.contains("No ISO 9660 image") {
-                return start;
-            }
-        }
-    }
-
-    *recorded_starts.last().unwrap()
+        tracks,
+    })
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn get_multisession_info(_device: Option<&str>) -> Result<Option<MultisessionInfo>> {
-    Ok(None)
+pub fn get_disc_sessions(_device: Option<&str>) -> Result<DiscSessionsInfo> {
+    bail!("Disc session reading via drutil is currently macOS-only");
 }
 
 #[cfg(target_os = "macos")]
 pub fn unmount_disc(disk_device: &str) -> Result<()> {
-    let status = Command::new("diskutil")
+    let _ = Command::new("diskutil")
         .args(["unmount", disk_device])
-        .status()
-        .context("Failed to run diskutil unmount")?;
-    if !status.success() {
-        // Ignore if already unmounted, only warn
-        eprintln!("Note: diskutil unmount {disk_device} exited with {status}");
+        .output();
+    Ok(())
+}
+
+/// Extracts a recorded track's raw 2048-byte sectors into `out_iso`.
+#[cfg(target_os = "macos")]
+pub fn extract_track_iso(disk_device: &str, track: &DiscTrack, out_iso: &Path) -> Result<()> {
+    unmount_disc(disk_device)?;
+    let mut src = File::open(disk_device)
+        .with_context(|| format!("Failed to open optical device {disk_device}"))?;
+    let mut dst = File::create(out_iso)?;
+
+    let offset = track.start_lba * 2048;
+    let total_bytes = track.size_blocks * 2048;
+    src.seek(SeekFrom::Start(offset))?;
+
+    let mut remaining = total_bytes;
+    let mut buf = vec![0u8; 64 * 1024];
+    while remaining > 0 {
+        let to_read = (remaining as usize).min(buf.len());
+        let n = src.read(&mut buf[..to_read])?;
+        if n == 0 {
+            break;
+        }
+        dst.write_all(&buf[..n])?;
+        remaining -= n as u64;
     }
     Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn extract_track_iso(_disk_device: &str, _track: &DiscTrack, _out_iso: &Path) -> Result<()> {
+    bail!("Track extraction is currently macOS-only");
 }
 
 pub fn list_devices() -> Result<()> {
