@@ -26,7 +26,16 @@ brew install glib gettext && cargo install --git https://github.com/zfgf11/bd-va
 
 ## Usage
 
-### 1. List optical drives
+### Guided Mode (Recommended)
+Simply run `bd-vault` with no arguments to launch the interactive step-by-step wizard (like `archinstall`):
+
+```bash
+bd-vault
+```
+
+### CLI Subcommands (for scripting)
+
+#### 1. List optical drives
 ```bash
 bd-vault devices
 ```

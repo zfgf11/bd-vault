@@ -2,6 +2,7 @@ mod burner;
 mod crypto;
 mod recovery;
 mod redundancy;
+mod wizard;
 
 use anyhow::{Context, Result};
 use burner::{DiscBlankStatus, DiscMode};
@@ -17,7 +18,7 @@ use tempfile::tempdir;
 #[command(about = "Incremental encrypted Blu-ray backup CLI with dvdisaster redundancy")]
 struct Cli {
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Subcommand)]
@@ -90,14 +91,15 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::Devices => burner::list_devices(),
-        Commands::Verify { iso } => redundancy::verify_iso(&iso),
-        Commands::Decrypt { input, output } => {
+        None => wizard::run(),
+        Some(Commands::Devices) => burner::list_devices(),
+        Some(Commands::Verify { iso }) => redundancy::verify_iso(&iso),
+        Some(Commands::Decrypt { input, output }) => {
             let pass = rpassword::prompt_password("Enter decryption passphrase: ")?;
             crypto::decrypt_file(&input, &output, &pass)
         }
-        Commands::Restore { input, out_dir } => run_restore(&input, &out_dir),
-        Commands::Backup {
+        Some(Commands::Restore { input, out_dir }) => run_restore(&input, &out_dir),
+        Some(Commands::Backup {
             files,
             encrypt,
             mode,
@@ -106,9 +108,10 @@ fn main() -> Result<()> {
             out_dir,
             with_recovery,
             no_recovery,
-        } => run_backup(
+        }) => run_backup(
             &files,
             encrypt,
+            None,
             mode,
             device.as_deref(),
             dry_run,
@@ -131,7 +134,7 @@ fn prompt_yes_no(question: &str, default_yes: bool) -> Result<bool> {
     Ok(matches!(trimmed.as_str(), "y" | "yes" | "j" | "ja"))
 }
 
-fn run_restore(input: &Path, out_dir: &Path) -> Result<()> {
+pub fn run_restore(input: &Path, out_dir: &Path) -> Result<()> {
     fs::create_dir_all(out_dir)?;
     let is_age = input
         .extension()
@@ -157,9 +160,10 @@ fn run_restore(input: &Path, out_dir: &Path) -> Result<()> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_backup(
+pub fn run_backup(
     files: &[PathBuf],
     encrypt: bool,
+    passphrase: Option<String>,
     mode: DiscMode,
     device: Option<&str>,
     dry_run: bool,
@@ -209,11 +213,17 @@ fn run_backup(
     }
 
     if encrypt {
-        let pass = rpassword::prompt_password("Enter encryption passphrase: ")?;
-        let confirm = rpassword::prompt_password("Confirm passphrase: ")?;
-        if pass != confirm {
-            anyhow::bail!("Passphrases do not match");
-        }
+        let pass = match passphrase {
+            Some(p) => p,
+            None => {
+                let p = rpassword::prompt_password("Enter encryption passphrase: ")?;
+                let confirm = rpassword::prompt_password("Confirm passphrase: ")?;
+                if p != confirm {
+                    anyhow::bail!("Passphrases do not match");
+                }
+                p
+            }
+        };
         let enc_path = staging_dir.join(format!("vault-{timestamp}.tar.age"));
         crypto::encrypt_file(&tar_path, &enc_path, &pass)?;
     } else {
