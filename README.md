@@ -1,40 +1,76 @@
 # bd-vault
 
-Incremental encrypted Blu-ray backup CLI with `dvdisaster` RS02 error-correction redundancy.
+**Incremental, encrypted Blu-ray archiving with built-in `dvdisaster` error-correction redundancy.**
 
-Licensed under **GPL-3.0-or-later** (compatible with bundling `dvdisaster`).
+`bd-vault` lets you back up sensitive files (such as account recovery codes and encrypted Bitwarden exports) onto **BD-R / BD-R DL** discs session by session—without wasting a full disc for a few kilobytes—while protecting every session with `age` encryption and `dvdisaster` RS02 forward error correction.
+
+---
 
 ## Features
-- **Zero-install `dvdisaster`**: On macOS (`aarch64`), the `dvdisaster` CLI binary (`0.79.10` NOGUI) is embedded directly into `bd-vault` via `include_bytes!` and extracted automatically at runtime.
-- **Multisession (BD-R / BD-R DL)** by default (`--mode multisession`), plus **BD-RE** overwrite mode (`--mode bd-re`).
-- **Optional `age` passphrase encryption** (`--encrypt`) + built-in `decrypt` command.
-- **`dvdisaster` RS02** error-correction data embedded into every session ISO, plus `verify` command.
+
+- **Incremental Multisession (BD-R / BD-R DL)** by default, plus **BD-RE** overwrite support (`--mode bd-re`)
+- **Zero-Install `dvdisaster`:** On Apple Silicon macOS (`aarch64`), `dvdisaster 0.79.10` (CLI) is embedded directly into the binary
+- **Optional `age` Passphrase Encryption:** Standard, auditable `.tar.age` archives—recoverable even without `bd-vault`
+- **Automatic Blank-Disc Recovery Kit:** Detects new/blank discs and offers to include a `_RECOVERY/` folder with offline instructions and the `bd-vault` binary
+- **Built-in Verification & Restore:** `verify` checks `dvdisaster` RS02 integrity; `restore` decrypts and extracts in one command
+
+---
 
 ## Installation (macOS)
+
 ```bash
 brew install glib gettext && cargo install --git https://github.com/zfgf11/bd-vault.git
 ```
 
+---
+
 ## Usage
+
+### 1. List optical drives
 ```bash
-# List optical drives
 bd-vault devices
-
-# Create an encrypted multisession backup on BD-R / BD-R DL
-bd-vault backup --files github-recovery.txt bitwarden-backup.json --encrypt
-
-# Dry-run (build ISO + dvdisaster RS02 ECC without burning)
-bd-vault backup --files github-recovery.txt --dry-run --out-dir ./out
-
-# Verify an ISO's dvdisaster ECC integrity
-bd-vault verify --iso ./out/bd-vault-20261211-220000.iso
-
-# Decrypt a .tar.age archive
-bd-vault decrypt --input vault-20261211-220000.tar.age --output vault.tar
 ```
 
-## Linux Port Plan
-`src/burner.rs` and `src/redundancy.rs` already have `#[cfg(target_os = "linux")]` backends using `xorriso` (`-as mkisofs`, `-devices`, multisession/blanking):
-1. Build `dvdisaster` (`./configure --with-gui=no && make`) on Linux `x86_64` / `aarch64` and place the binary at `assets/bin/linux-<arch>/dvdisaster` to embed it via `include_bytes!`.
-2. Verify `xorriso` multisession (`-M` / `-dev /dev/sr0`) and `growisofs` fallback on real BD-R / BD-RE hardware.
-3. Add Linux packaging (`cargo-deb`, `.spec`) similar to `safeeyes-rs`.
+### 2. Back up files to Blu-ray
+```bash
+# Encrypted multisession backup (recommended for BD-R / BD-R DL)
+bd-vault backup --files github-recovery.txt bitwarden-backup.json --encrypt
+
+# Dry-run: build ISO + dvdisaster RS02 ECC locally without burning
+bd-vault backup --files github-recovery.txt --encrypt --dry-run --out-dir ./out
+
+# Always include or skip the _RECOVERY/ kit
+bd-vault backup --files github-recovery.txt --with-recovery
+bd-vault backup --files github-recovery.txt --no-recovery
+```
+
+### 3. Verify & Restore
+```bash
+# Verify dvdisaster RS02 ECC integrity of an ISO
+bd-vault verify --iso ./out/bd-vault-20261211-220000.iso
+
+# Decrypt and extract a .tar.age archive in one step
+bd-vault restore --input /Volumes/BDVAULT/vault-20261211-220000.tar.age --out-dir ./restored
+
+# Decrypt only
+bd-vault decrypt --input /Volumes/BDVAULT/vault-20261211-220000.tar.age --output vault.tar
+```
+
+---
+
+## Recovering Without `bd-vault`
+
+Every session is stored as a standard ISO filesystem containing standard `.tar` or `.tar.age` archives. You are never locked into `bd-vault`:
+
+```bash
+age -d -o vault.tar vault-20261211-220000.tar.age
+tar -xf vault.tar
+```
+
+If a disc develops read errors over time, you can repair the ISO using `dvdisaster -f -i disc.iso`.
+
+---
+
+## License
+
+Licensed under **GPL-3.0-or-later** (see [LICENSE](LICENSE)) due to bundling `dvdisaster`.
