@@ -10,6 +10,11 @@ Licensed under **GPL-3.0-or-later** (compatible with bundling `dvdisaster`).
 - **Optional `age` passphrase encryption** (`--encrypt`) + built-in `decrypt` command.
 - **`dvdisaster` RS02** error-correction data embedded into every session ISO, plus `verify` command.
 
+## Installation (macOS)
+```bash
+brew install glib gettext && cargo install --git https://github.com/zfgf11/bd-vault.git
+```
+
 ## Usage
 ```bash
 # List optical drives
