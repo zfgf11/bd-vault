@@ -115,7 +115,7 @@ pub fn get_multisession_info(device: Option<&str>) -> Result<Option<Multisession
         .context("Failed to run drutil trackinfo")?;
     let track_str = String::from_utf8_lossy(&track_out.stdout);
 
-    let mut last_recorded_start: Option<u64> = None;
+    let mut recorded_starts: Vec<u64> = Vec::new();
     let mut next_writable: Option<u64> = None;
 
     let mut cur_start: Option<u64> = None;
@@ -125,12 +125,12 @@ pub fn get_multisession_info(device: Option<&str>) -> Result<Option<Multisession
     let flush_track = |start: Option<u64>,
                        nwa: Option<u64>,
                        blank: Option<bool>,
-                       last_rec: &mut Option<u64>,
+                       rec_starts: &mut Vec<u64>,
                        next_w: &mut Option<u64>| {
         match blank {
             Some(false) => {
                 if let Some(s) = start {
-                    *last_rec = Some(s);
+                    rec_starts.push(s);
                 }
             }
             Some(true) => {
@@ -149,7 +149,7 @@ pub fn get_multisession_info(device: Option<&str>) -> Result<Option<Multisession
                 cur_start,
                 cur_nwa,
                 cur_blank,
-                &mut last_recorded_start,
+                &mut recorded_starts,
                 &mut next_writable,
             );
             cur_start = None;
@@ -173,21 +173,58 @@ pub fn get_multisession_info(device: Option<&str>) -> Result<Option<Multisession
         cur_start,
         cur_nwa,
         cur_blank,
-        &mut last_recorded_start,
+        &mut recorded_starts,
         &mut next_writable,
     );
 
-    if let (Some(last_session_start), Some(next_writable_address)) =
-        (last_recorded_start, next_writable)
-    {
-        Ok(Some(MultisessionInfo {
-            disk_device,
-            last_session_start,
-            next_writable_address,
-        }))
-    } else {
-        Ok(None)
+    let Some(next_writable_address) = next_writable else {
+        return Ok(None);
+    };
+    if recorded_starts.is_empty() {
+        return Ok(None);
     }
+
+    let last_session_start = if recorded_starts.len() == 1 {
+        recorded_starts[0]
+    } else {
+        pick_latest_valid_session(&disk_device, &recorded_starts)
+    };
+
+    Ok(Some(MultisessionInfo {
+        disk_device,
+        last_session_start,
+        next_writable_address,
+    }))
+}
+
+#[cfg(target_os = "macos")]
+fn pick_latest_valid_session(disk_device: &str, recorded_starts: &[u64]) -> u64 {
+    let Ok(xorriso) = which::which("xorriso") else {
+        return *recorded_starts.last().unwrap();
+    };
+    let _ = unmount_disc(disk_device);
+    let indev = format!("stdio:{disk_device}");
+
+    for &start in recorded_starts.iter().rev() {
+        if let Ok(out) = Command::new(&xorriso)
+            .args([
+                "-indev",
+                &indev,
+                "-load",
+                "sbsector",
+                &start.to_string(),
+                "-ls",
+                "/",
+            ])
+            .output()
+        {
+            if out.status.success() {
+                return start;
+            }
+        }
+    }
+
+    *recorded_starts.last().unwrap()
 }
 
 #[cfg(not(target_os = "macos"))]
