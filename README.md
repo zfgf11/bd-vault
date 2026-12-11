@@ -19,8 +19,10 @@
 ## Installation (macOS)
 
 ```bash
-brew install glib gettext xorriso cdrtools && git clone --depth 1 https://github.com/zfgf11/bd-vault.git /tmp/bd-vault && cargo install --path /tmp/bd-vault && rm -rf /tmp/bd-vault
+brew install glib gettext xorriso && git clone --depth 1 https://github.com/zfgf11/bd-vault.git /tmp/bd-vault && cargo install --path /tmp/bd-vault && rm -rf /tmp/bd-vault
 ```
+
+> **macOS BD-R Multisession Note:** macOS's optical driver (`drutil` / `IOBDMedia`) and `cdrtools` (`cdrecord` 3.02a09) have OS/driver limitations with incremental BD-R multisession. On macOS, **single-session BD-R** and **BD-RE** (`--mode bd-re`) work reliably; full incremental BD-R multisession is targeted for the Linux port (`xorriso`).
 
 ---
 

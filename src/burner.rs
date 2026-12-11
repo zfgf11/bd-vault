@@ -393,43 +393,53 @@ pub fn list_devices() -> Result<()> {
 pub fn burn_iso(iso_path: &Path, mode: DiscMode, device: Option<&str>) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
-        let cdrecord = which::which("cdrecord")
-            .context("cdrecord is required on macOS (install via `brew install cdrtools`)")?;
+        let mut cmd = Command::new("drutil");
+        cmd.arg("burn");
+        if mode == DiscMode::Multisession {
+            cmd.arg("-appendable");
+        } else {
+            cmd.arg("-erase");
+        }
+        if let Some(dev) = device {
+            cmd.args(["-drive", dev]);
+        }
+        cmd.arg(iso_path);
+        cmd.stdout(std::process::Stdio::piped());
+        cmd.stderr(std::process::Stdio::piped());
 
-        // Ensure any mounted disc is unmounted before pausing diskarbitrationd.
-        if let Ok(info) = get_disc_sessions(device) {
-            let _ = unmount_disc(&info.disk_device);
+        let mut child = cmd.spawn().context("Failed to run drutil burn")?;
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+
+        let err_handle = std::thread::spawn(move || {
+            let mut failed = false;
+            if let Some(err) = stderr {
+                use std::io::{BufRead, BufReader};
+                for line in BufReader::new(err).lines().map_while(Result::ok) {
+                    eprintln!("{line}");
+                    if line.contains("Burn failed:") {
+                        failed = true;
+                    }
+                }
+            }
+            failed
+        });
+
+        let mut out_failed = false;
+        if let Some(out) = stdout {
+            use std::io::{BufRead, BufReader};
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                println!("{line}");
+                if line.contains("Burn failed:") {
+                    out_failed = true;
+                }
+            }
         }
 
-        println!("Burning via cdrecord (sudo required to temporarily pause macOS diskarbitrationd)...");
-        let multi_flag = if mode == DiscMode::Multisession {
-            "-multi"
-        } else {
-            "blank=fast"
-        };
-        let dev_arg = device.unwrap_or("IOBDServices");
-
-        let script = r#"
-set -e
-DA_PID=$(pgrep -x diskarbitrationd || true)
-if [ -n "$DA_PID" ]; then
-  kill -STOP "$DA_PID"
-  trap 'kill -CONT "$DA_PID" 2>/dev/null || true' EXIT
-fi
-"$1" -v dev="$2" "$3" "$4"
-"#;
-
-        let status = Command::new("sudo")
-            .args(["sh", "-c", script, "bd-vault-burn"])
-            .arg(&cdrecord)
-            .arg(dev_arg)
-            .arg(multi_flag)
-            .arg(iso_path)
-            .status()
-            .context("Failed to run sudo cdrecord")?;
-
-        if !status.success() {
-            bail!("cdrecord burn failed with status: {status}");
+        let err_failed = err_handle.join().unwrap_or(false);
+        let status = child.wait().context("Failed to wait for drutil burn")?;
+        if !status.success() || out_failed || err_failed {
+            bail!("drutil burn failed (status: {status})");
         }
         return Ok(());
     }
