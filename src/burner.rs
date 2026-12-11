@@ -253,10 +253,42 @@ pub fn burn_iso(iso_path: &Path, mode: DiscMode, device: Option<&str>) -> Result
             cmd.args(["-drive", dev]);
         }
         cmd.arg(iso_path);
+        cmd.stdout(std::process::Stdio::piped());
+        cmd.stderr(std::process::Stdio::piped());
 
-        let status = cmd.status().context("Failed to run drutil burn")?;
-        if !status.success() {
-            bail!("drutil burn failed with status: {status}");
+        let mut child = cmd.spawn().context("Failed to run drutil burn")?;
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+
+        let err_handle = std::thread::spawn(move || {
+            let mut failed = false;
+            if let Some(err) = stderr {
+                use std::io::{BufRead, BufReader};
+                for line in BufReader::new(err).lines().map_while(Result::ok) {
+                    eprintln!("{line}");
+                    if line.contains("Burn failed:") {
+                        failed = true;
+                    }
+                }
+            }
+            failed
+        });
+
+        let mut out_failed = false;
+        if let Some(out) = stdout {
+            use std::io::{BufRead, BufReader};
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                println!("{line}");
+                if line.contains("Burn failed:") {
+                    out_failed = true;
+                }
+            }
+        }
+
+        let err_failed = err_handle.join().unwrap_or(false);
+        let status = child.wait().context("Failed to wait for drutil burn")?;
+        if !status.success() || out_failed || err_failed {
+            bail!("drutil burn failed (status: {status})");
         }
         return Ok(());
     }

@@ -92,6 +92,7 @@ pub fn create_iso(
         if !status.success() {
             bail!("xorriso multisession ISO creation failed with status: {status}");
         }
+        pad_iso_for_bluray(iso_path)?;
         return Ok(());
     }
 
@@ -106,6 +107,7 @@ pub fn create_iso(
         if !status.success() {
             bail!("xorriso ISO creation failed with status: {status}");
         }
+        pad_iso_for_bluray(iso_path)?;
         return Ok(());
     }
 
@@ -135,6 +137,26 @@ pub fn create_iso(
     {
         bail!("xorriso is required to create ISO images on this platform");
     }
+}
+
+/// Pads an ISO image to at least 2 MiB (1024 sectors) and a multiple of
+/// 64 KiB (32 sectors = 1 Blu-ray ECC cluster) so BD-R drives don't fail on tiny tracks.
+fn pad_iso_for_bluray(iso_path: &Path) -> Result<()> {
+    let min_bytes: u64 = 2 * 1024 * 1024;
+    let cluster_bytes: u64 = 64 * 1024;
+    let file = fs::OpenOptions::new().write(true).open(iso_path)?;
+    let len = file.metadata()?.len();
+    let target = len.max(min_bytes);
+    let rem = target % cluster_bytes;
+    let padded = if rem == 0 {
+        target
+    } else {
+        target + (cluster_bytes - rem)
+    };
+    if padded > len {
+        file.set_len(padded)?;
+    }
+    Ok(())
 }
 
 /// Creates a separate `dvdisaster` RS01 `.ecc` file for an individual archive
