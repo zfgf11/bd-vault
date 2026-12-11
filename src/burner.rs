@@ -11,6 +11,66 @@ pub enum DiscMode {
     BdRe,
 }
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum DiscBlankStatus {
+    Blank,
+    NotBlank,
+    Unknown,
+}
+
+/// Checks whether the inserted disc appears to be blank/new.
+pub fn check_disc_blank(device: Option<&str>) -> DiscBlankStatus {
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = Command::new("drutil");
+        cmd.arg("status");
+        if let Some(dev) = device {
+            cmd.args(["-drive", dev]);
+        }
+        if let Ok(out) = cmd.output() {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout).to_lowercase();
+                if text.contains("no media") || text.contains("none") && !text.contains("bd-r") {
+                    return DiscBlankStatus::Unknown;
+                }
+                if text.contains("blank") || text.contains("sessions: 0") {
+                    return DiscBlankStatus::Blank;
+                }
+                if text.contains("sessions:") {
+                    return DiscBlankStatus::NotBlank;
+                }
+            }
+        }
+        DiscBlankStatus::Unknown
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let dev = device.unwrap_or("/dev/sr0");
+        if let Ok(out) = Command::new("xorriso").args(["-dev", dev, "-toc"]).output() {
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+            .to_lowercase();
+            if text.contains("is blank") || text.contains("blank medium") {
+                return DiscBlankStatus::Blank;
+            }
+            if text.contains("toc layout") || text.contains("session") {
+                return DiscBlankStatus::NotBlank;
+            }
+        }
+        DiscBlankStatus::Unknown
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = device;
+        DiscBlankStatus::Unknown
+    }
+}
+
 pub fn list_devices() -> Result<()> {
     #[cfg(target_os = "macos")]
     {
@@ -73,8 +133,6 @@ pub fn burn_iso(iso_path: &Path, mode: DiscMode, device: Option<&str>) -> Result
             cmd.args(["-blank", "as_needed"]);
         }
         cmd.args(["-write_type", "auto", "-isosize", "-add_plainly", "none"]);
-        // For raw ISO burning on Linux, growisofs is also a common alternative:
-        // growisofs -Z /dev/sr0=image.iso (or -M for multisession)
         cmd.arg(iso_path);
 
         let status = cmd.status().context("Failed to run xorriso")?;

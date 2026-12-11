@@ -1,12 +1,14 @@
 mod burner;
 mod crypto;
+mod recovery;
 mod redundancy;
 
 use anyhow::{Context, Result};
-use burner::DiscMode;
+use burner::{DiscBlankStatus, DiscMode};
 use chrono::Utc;
 use clap::{Parser, Subcommand};
 use std::fs::{self, File};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use tempfile::tempdir;
 
@@ -45,6 +47,14 @@ enum Commands {
         /// Optional directory to save the generated ISO image
         #[arg(short, long)]
         out_dir: Option<PathBuf>,
+
+        /// Always include the _RECOVERY/ folder (guide + binary)
+        #[arg(long, conflicts_with = "no_recovery")]
+        with_recovery: bool,
+
+        /// Skip the _RECOVERY/ folder even on a blank disc
+        #[arg(long)]
+        no_recovery: bool,
     },
     /// Verify an ISO image using embedded dvdisaster
     Verify {
@@ -62,6 +72,16 @@ enum Commands {
         #[arg(short, long)]
         output: PathBuf,
     },
+    /// Decrypt (if .age) and extract a backup archive (.tar or .tar.age) into a directory
+    Restore {
+        /// Path to the .tar or .tar.age archive
+        #[arg(short, long)]
+        input: PathBuf,
+
+        /// Destination directory to extract files into
+        #[arg(short, long, default_value = "./restored")]
+        out_dir: PathBuf,
+    },
     /// List available optical drives
     Devices,
 }
@@ -76,6 +96,7 @@ fn main() -> Result<()> {
             let pass = rpassword::prompt_password("Enter decryption passphrase: ")?;
             crypto::decrypt_file(&input, &output, &pass)
         }
+        Commands::Restore { input, out_dir } => run_restore(&input, &out_dir),
         Commands::Backup {
             files,
             encrypt,
@@ -83,10 +104,59 @@ fn main() -> Result<()> {
             device,
             dry_run,
             out_dir,
-        } => run_backup(&files, encrypt, mode, device.as_deref(), dry_run, out_dir.as_deref()),
+            with_recovery,
+            no_recovery,
+        } => run_backup(
+            &files,
+            encrypt,
+            mode,
+            device.as_deref(),
+            dry_run,
+            out_dir.as_deref(),
+            with_recovery,
+            no_recovery,
+        ),
     }
 }
 
+fn prompt_yes_no(question: &str, default_yes: bool) -> Result<bool> {
+    print!("{question}");
+    io::stdout().flush()?;
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+    let trimmed = answer.trim().to_lowercase();
+    if trimmed.is_empty() {
+        return Ok(default_yes);
+    }
+    Ok(matches!(trimmed.as_str(), "y" | "yes" | "j" | "ja"))
+}
+
+fn run_restore(input: &Path, out_dir: &Path) -> Result<()> {
+    fs::create_dir_all(out_dir)?;
+    let is_age = input
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("age"));
+
+    let work_dir = tempdir()?;
+    let tar_path = if is_age {
+        let pass = rpassword::prompt_password("Enter decryption passphrase: ")?;
+        let decrypted_tar = work_dir.path().join("decrypted.tar");
+        crypto::decrypt_file(input, &decrypted_tar, &pass)?;
+        decrypted_tar
+    } else {
+        input.to_path_buf()
+    };
+
+    let tar_file = File::open(&tar_path)
+        .with_context(|| format!("Failed to open archive: {}", tar_path.display()))?;
+    let mut archive = tar::Archive::new(tar_file);
+    archive.unpack(out_dir)?;
+    println!("Restored files to {}", out_dir.display());
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_backup(
     files: &[PathBuf],
     encrypt: bool,
@@ -94,10 +164,30 @@ fn run_backup(
     device: Option<&str>,
     dry_run: bool,
     out_dir: Option<&Path>,
+    with_recovery: bool,
+    no_recovery: bool,
 ) -> Result<()> {
     let work_dir = tempdir()?;
     let staging_dir = work_dir.path().join("staging");
     fs::create_dir_all(&staging_dir)?;
+
+    let include_recovery = if with_recovery {
+        true
+    } else if no_recovery || dry_run {
+        false
+    } else if burner::check_disc_blank(device) == DiscBlankStatus::Blank {
+        prompt_yes_no(
+            "New/blank disc detected! Include _RECOVERY/ kit (offline guide + bd-vault binary)? [Y/n]: ",
+            true,
+        )?
+    } else {
+        false
+    };
+
+    if include_recovery {
+        recovery::add_recovery_kit(&staging_dir, true)?;
+        println!("Added _RECOVERY/ kit to this session.");
+    }
 
     let timestamp = Utc::now().format("%Y%m%d-%H%M%S").to_string();
     let tar_path = work_dir.path().join(format!("vault-{timestamp}.tar"));
