@@ -19,7 +19,7 @@
 ## Installation (macOS)
 
 ```bash
-brew install glib gettext && CARGO_NET_GIT_FETCH_WITH_CLI=true cargo install --git https://github.com/zfgf11/bd-vault.git
+brew install glib gettext && git clone --depth 1 https://github.com/zfgf11/bd-vault.git /tmp/bd-vault && cargo install --path /tmp/bd-vault && rm -rf /tmp/bd-vault
 ```
 
 ---
