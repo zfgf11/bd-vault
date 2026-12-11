@@ -212,7 +212,7 @@ pub fn run_backup(
         tar_builder.finish()?;
     }
 
-    if encrypt {
+    let archive_in_staging = if encrypt {
         let pass = match passphrase {
             Some(p) => p,
             None => {
@@ -226,9 +226,23 @@ pub fn run_backup(
         };
         let enc_path = staging_dir.join(format!("vault-{timestamp}.tar.age"));
         crypto::encrypt_file(&tar_path, &enc_path, &pass)?;
+        enc_path
     } else {
         let dest = staging_dir.join(format!("vault-{timestamp}.tar"));
-        fs::copy(&tar_path, dest)?;
+        fs::copy(&tar_path, &dest)?;
+        dest
+    };
+
+    if mode == DiscMode::Multisession {
+        let ecc_name = format!(
+            "{}.ecc",
+            archive_in_staging
+                .file_name()
+                .context("Missing archive file name")?
+                .to_string_lossy()
+        );
+        let ecc_path = staging_dir.join(ecc_name);
+        redundancy::add_file_ecc(&archive_in_staging, &ecc_path)?;
     }
 
     let iso_name = format!("bd-vault-{timestamp}.iso");
@@ -240,9 +254,18 @@ pub fn run_backup(
         None => work_dir.path().join(&iso_name),
     };
 
+    let multisession = if !dry_run && mode == DiscMode::Multisession {
+        burner::get_multisession_info(device)?
+    } else {
+        None
+    };
+
     let volume_label = format!("BDVAULT_{timestamp}");
-    redundancy::create_iso(&staging_dir, &iso_path, &volume_label)?;
-    redundancy::add_dvdisaster_ecc(&iso_path)?;
+    redundancy::create_iso(&staging_dir, &iso_path, &volume_label, multisession.as_ref())?;
+
+    if mode == DiscMode::BdRe {
+        redundancy::add_dvdisaster_ecc(&iso_path)?;
+    }
 
     if dry_run {
         println!("Dry run complete. ISO with dvdisaster ECC: {}", iso_path.display());

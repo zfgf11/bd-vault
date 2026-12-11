@@ -18,6 +18,13 @@ pub enum DiscBlankStatus {
     Unknown,
 }
 
+#[derive(Clone, Debug)]
+pub struct MultisessionInfo {
+    pub disk_device: String,
+    pub last_session_start: u64,
+    pub next_writable_address: u64,
+}
+
 /// Checks whether the inserted disc appears to be blank/new.
 pub fn check_disc_blank(device: Option<&str>) -> DiscBlankStatus {
     #[cfg(target_os = "macos")]
@@ -30,7 +37,7 @@ pub fn check_disc_blank(device: Option<&str>) -> DiscBlankStatus {
         if let Ok(out) = cmd.output() {
             if out.status.success() {
                 let text = String::from_utf8_lossy(&out.stdout).to_lowercase();
-                if text.contains("no media") || text.contains("none") && !text.contains("bd-r") {
+                if text.contains("no media") || (text.contains("none") && !text.contains("bd-r")) {
                     return DiscBlankStatus::Unknown;
                 }
                 if text.contains("blank") || text.contains("sessions: 0") {
@@ -69,6 +76,136 @@ pub fn check_disc_blank(device: Option<&str>) -> DiscBlankStatus {
         let _ = device;
         DiscBlankStatus::Unknown
     }
+}
+
+/// Queries multisession track offsets on an existing appendable disc (macOS).
+#[cfg(target_os = "macos")]
+pub fn get_multisession_info(device: Option<&str>) -> Result<Option<MultisessionInfo>> {
+    let mut status_cmd = Command::new("drutil");
+    status_cmd.arg("status");
+    if let Some(dev) = device {
+        status_cmd.args(["-drive", dev]);
+    }
+    let status_out = status_cmd.output().context("Failed to run drutil status")?;
+    let status_str = String::from_utf8_lossy(&status_out.stdout);
+
+    let disk_device = status_str
+        .lines()
+        .find_map(|line| {
+            let idx = line.find("Name:")?;
+            let val = line[idx + 5..].trim();
+            if val.starts_with("/dev/disk") {
+                Some(val.to_string())
+            } else {
+                None
+            }
+        });
+
+    let Some(disk_device) = disk_device else {
+        return Ok(None);
+    };
+
+    let mut track_cmd = Command::new("drutil");
+    track_cmd.arg("trackinfo");
+    if let Some(dev) = device {
+        track_cmd.args(["-drive", dev]);
+    }
+    let track_out = track_cmd
+        .output()
+        .context("Failed to run drutil trackinfo")?;
+    let track_str = String::from_utf8_lossy(&track_out.stdout);
+
+    let mut last_recorded_start: Option<u64> = None;
+    let mut next_writable: Option<u64> = None;
+
+    let mut cur_start: Option<u64> = None;
+    let mut cur_nwa: Option<u64> = None;
+    let mut cur_blank: Option<bool> = None;
+
+    let flush_track = |start: Option<u64>,
+                       nwa: Option<u64>,
+                       blank: Option<bool>,
+                       last_rec: &mut Option<u64>,
+                       next_w: &mut Option<u64>| {
+        match blank {
+            Some(false) => {
+                if let Some(s) = start {
+                    *last_rec = Some(s);
+                }
+            }
+            Some(true) => {
+                if let Some(n) = nwa {
+                    *next_w = Some(n);
+                }
+            }
+            None => {}
+        }
+    };
+
+    for line in track_str.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("Track ") && trimmed.ends_with("info:") {
+            flush_track(
+                cur_start,
+                cur_nwa,
+                cur_blank,
+                &mut last_recorded_start,
+                &mut next_writable,
+            );
+            cur_start = None;
+            cur_nwa = None;
+            cur_blank = None;
+        } else if let Some(val) = trimmed.strip_prefix("trackStartAddress:") {
+            cur_start = val.trim().split_whitespace().next().and_then(|s| s.parse().ok());
+        } else if let Some(val) = trimmed.strip_prefix("nextWritableAddress:") {
+            if val.contains("(valid)") {
+                cur_nwa = val.trim().split_whitespace().next().and_then(|s| s.parse().ok());
+            }
+        } else if let Some(val) = trimmed.strip_prefix("blank:") {
+            cur_blank = match val.trim() {
+                "true" => Some(true),
+                "false" => Some(false),
+                _ => None,
+            };
+        }
+    }
+    flush_track(
+        cur_start,
+        cur_nwa,
+        cur_blank,
+        &mut last_recorded_start,
+        &mut next_writable,
+    );
+
+    if let (Some(last_session_start), Some(next_writable_address)) =
+        (last_recorded_start, next_writable)
+    {
+        Ok(Some(MultisessionInfo {
+            disk_device,
+            last_session_start,
+            next_writable_address,
+        }))
+    } else {
+        Ok(None)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn get_multisession_info(_device: Option<&str>) -> Result<Option<MultisessionInfo>> {
+    Ok(None)
+}
+
+#[cfg(target_os = "macos")]
+pub fn unmount_disc(disk_device: &str) -> Result<()> {
+    let status = Command::new("diskutil")
+        .args(["unmount", disk_device])
+        .status()
+        .context("Failed to run diskutil unmount")?;
+    if !status.success() {
+        // Ignore if already unmounted, only warn
+        eprintln!("Note: diskutil unmount {disk_device} exited with {status}");
+    }
+    Ok(())
 }
 
 pub fn list_devices() -> Result<()> {
